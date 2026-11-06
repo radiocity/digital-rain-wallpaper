@@ -2,7 +2,7 @@
 // @id              digital-rain-wallpaper
 // @name            Digital Rain Wallpaper
 // @description     Plays a digital rain animation as the desktop background, rendered with Direct3D 11 behind the desktop icons
-// @version         0.10.0
+// @version         0.10.1
 // @author          radiocity
 // @github          https://github.com/radiocity
 // @license         GPL-3.0
@@ -20,6 +20,8 @@ your desktop background.
 The animation is drawn with Direct3D 11 into a window behind the desktop
 icons, so icons, right-click menus and drag and drop keep working. One
 animation spans all monitors.
+
+![Digital rain falling on a black background in three layers, with a blurred back layer and blinking white characters](https://raw.githubusercontent.com/radiocity/digital-rain-wallpaper/refs/heads/main/previews/digital-rain.gif)
 
 ## Features
 
