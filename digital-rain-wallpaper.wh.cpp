@@ -2,7 +2,7 @@
 // @id              digital-rain-wallpaper
 // @name            Digital Rain Wallpaper
 // @description     Plays a digital rain animation as the desktop background, rendered with Direct3D 11 behind the desktop icons
-// @version         0.10.1
+// @version         0.11.0
 // @author          radiocity
 // @github          https://github.com/radiocity
 // @license         GPL-3.0
@@ -69,9 +69,12 @@ animation spans all monitors.
   and optionally in quotes, for example
   `https://www.alarabiya.net/feed/rss2/ar.xml; "https://feeds.feedburner.com/TheHackersNews"`.
   Each column spells a headline from the feeds, then the next one. Feeds
-  refresh every 15 minutes. A feed that can't be read shows an error at the
-  bottom center, at the size of the FPS counter. Empty plays the original
-  characters.
+  refresh at the RSS refresh interval. A feed that can't be read shows an
+  error at the bottom center, at the size of the FPS counter. Empty plays the
+  original characters.
+- **RSS refresh interval:** seconds between feed updates, 300 by default,
+  from 30 to 86400. After a failed update the feeds are tried again within a
+  minute.
 - **Screensaver inactivity timeout:** seconds without keyboard or mouse
   input before the rain plays fullscreen above all windows and hides the
   cursor. 0, the default, turns the screensaver off. While it's on, the
@@ -117,6 +120,9 @@ This mod is licensed under GPL-3.0.
 - rssFeeds: ""
   $name: RSS feeds
   $description: RSS or Atom feed links, separated by commas or semicolons, optionally in quotes. The columns spell the feed headlines. Empty plays the original characters.
+- rssRefresh: 300
+  $name: RSS refresh interval (seconds)
+  $description: Seconds between feed updates, from 30 to 86400. After a failed update the feeds are tried again within a minute.
 - direction: bottom
   $name: Direction
   $description: Direction the characters fly in. The characters stay upright.
@@ -313,8 +319,11 @@ constexpr LONG kScreensaverMouseSlop = 4;
 constexpr UINT kMsgReloadSettings = WM_APP + 1;
 constexpr UINT kMsgFeedsUpdated = WM_APP + 2;
 
-constexpr DWORD kFeedRefreshMs = 15 * 60 * 1000;
-constexpr DWORD kFeedRetryMs = 60 * 1000;
+constexpr int kDefaultFeedRefreshSeconds = 300;
+constexpr int kMinFeedRefreshSeconds = 30;
+constexpr int kMaxFeedRefreshSeconds = 24 * 60 * 60;
+// Retry after a failed fetch, unless the refresh interval is shorter.
+constexpr ULONGLONG kFeedRetryMs = 60 * 1000;
 constexpr ULONGLONG kFeedTimeoutMs = 20 * 1000;
 constexpr size_t kMaxTitlesPerFeed = 50;
 constexpr size_t kMaxTitleLength = 200;
@@ -463,6 +472,7 @@ struct Settings {
   bool pause_when_covered = true;
   bool pause_on_battery = false;
   std::wstring rss_feeds;
+  DWORD rss_refresh_ms = kDefaultFeedRefreshSeconds * 1000;
   bool show_fps = false;
   FpsPosition fps_position = FpsPosition::kTopRight;
   Direction direction = Direction::kBottom;
@@ -613,6 +623,11 @@ Settings LoadSettings() {
   PCWSTR rss_feeds = Wh_GetStringSetting(L"rssFeeds");
   settings.rss_feeds = rss_feeds;
   Wh_FreeStringSetting(rss_feeds);
+  settings.rss_refresh_ms =
+      static_cast<DWORD>(std::clamp(Wh_GetIntSetting(L"rssRefresh"),
+                                    kMinFeedRefreshSeconds,
+                                    kMaxFeedRefreshSeconds)) *
+      1000;
   settings.show_fps = Wh_GetIntSetting(L"showFps") != 0;
 
   PCWSTR fps_position = Wh_GetStringSetting(L"fpsPosition");
@@ -2487,8 +2502,8 @@ class FeedFetcher {
   ~FeedFetcher();
 
   bool Start();
-  // Fetches the links now if they changed, then on a schedule.
-  void SetLinks(const std::vector<std::wstring>& links);
+  // Fetches the links now if they changed, then every refresh_ms.
+  void SetLinks(const std::vector<std::wstring>& links, DWORD refresh_ms);
   FeedContent TakeContent();
 
  private:
@@ -2510,6 +2525,9 @@ class FeedFetcher {
   std::mutex mutex_;
   std::vector<std::wstring> links_;  // Guarded by mutex_.
   bool links_set_ = false;           // Guarded by mutex_.
+  bool links_changed_ = false;       // Guarded by mutex_.
+  // Guarded by mutex_.
+  DWORD refresh_ms_ = kDefaultFeedRefreshSeconds * 1000;
   FeedContent content_;              // Guarded by mutex_.
 };
 
@@ -2531,12 +2549,16 @@ bool FeedFetcher::Start() {
   return thread_ != nullptr;
 }
 
-void FeedFetcher::SetLinks(const std::vector<std::wstring>& links) {
+void FeedFetcher::SetLinks(const std::vector<std::wstring>& links,
+                           DWORD refresh_ms) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (links_set_ && links == links_) return;
+    const bool links_changed = !links_set_ || links != links_;
+    if (!links_changed && refresh_ms == refresh_ms_) return;
     links_ = links;
     links_set_ = true;
+    refresh_ms_ = refresh_ms;
+    if (links_changed) links_changed_ = true;
   }
   SetEvent(wake_event_);
 }
@@ -2555,17 +2577,40 @@ void FeedFetcher::Run() {
   const bool com_initialized =
       SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
   const HANDLE handles[] = {stop_event_, wake_event_};
-  DWORD wait_ms = INFINITE;
+  ULONGLONG last_fetch_tick = 0;
+  bool last_fetch_failed = false;
   for (;;) {
-    const DWORD wait = WaitForMultipleObjects(std::size(handles), handles,
-                                              FALSE, wait_ms);
-    if (wait != WAIT_OBJECT_0 + 1 && wait != WAIT_TIMEOUT) break;
-
+    // New links are fetched at once. Otherwise the next fetch is due one
+    // interval after the last, so a new interval applies right away.
     std::vector<std::wstring> links;
+    DWORD wait_ms = INFINITE;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       links = links_;
+      if (links_changed_) {
+        wait_ms = 0;
+      } else if (!links_.empty()) {
+        const ULONGLONG interval =
+            last_fetch_failed ? std::min<ULONGLONG>(kFeedRetryMs, refresh_ms_)
+                              : refresh_ms_;
+        const ULONGLONG elapsed = GetTickCount64() - last_fetch_tick;
+        wait_ms = elapsed >= interval ? 0
+                                      : static_cast<DWORD>(interval - elapsed);
+      }
     }
+    if (wait_ms > 0) {
+      const DWORD wait = WaitForMultipleObjects(std::size(handles), handles,
+                                                FALSE, wait_ms);
+      if (wait == WAIT_OBJECT_0 + 1) continue;  // Recomputes the due time.
+      if (wait != WAIT_TIMEOUT) break;
+    }
+    if (IsStopping()) break;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      links = links_;
+      links_changed_ = false;
+    }
+    last_fetch_tick = GetTickCount64();
     FeedContent content;
     for (const std::wstring& link : links) {
       std::vector<std::wstring> titles;
@@ -2584,9 +2629,7 @@ void FeedFetcher::Run() {
     }
     if (IsStopping()) break;
 
-    wait_ms = links.empty()            ? INFINITE
-              : content.errors.empty() ? kFeedRefreshMs
-                                       : kFeedRetryMs;
+    last_fetch_failed = !content.errors.empty();
     {
       std::lock_guard<std::mutex> lock(mutex_);
       content_ = std::move(content);
@@ -3079,7 +3122,8 @@ bool DesktopWallpaper::Create(HWND host) {
 
   feed_fetcher_ = std::make_unique<FeedFetcher>(GetCurrentThreadId());
   if (feed_fetcher_->Start()) {
-    feed_fetcher_->SetLinks(ParseFeedLinks(settings_.rss_feeds));
+    feed_fetcher_->SetLinks(ParseFeedLinks(settings_.rss_feeds),
+                            settings_.rss_refresh_ms);
   } else {
     Wh_Log(L"Starting the feed thread failed: %lu", GetLastError());
     feed_fetcher_.reset();
@@ -3261,7 +3305,8 @@ void DesktopWallpaper::ReloadSettings() {
   }
   ApplyFrameLimit();
   if (feed_fetcher_) {
-    feed_fetcher_->SetLinks(ParseFeedLinks(settings_.rss_feeds));
+    feed_fetcher_->SetLinks(ParseFeedLinks(settings_.rss_feeds),
+                            settings_.rss_refresh_ms);
   }
   UpdatePauseState();
   if (!paused_) ScheduleFrame(0.0);

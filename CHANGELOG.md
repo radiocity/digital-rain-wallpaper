@@ -5,6 +5,14 @@ All notable changes to this mod are documented in this file. Entries follow
 versions follow [Semantic Versioning](https://semver.org/) with the project
 rule from [AGENTS.md](AGENTS.md): breaking changes bump MINOR, never MAJOR.
 
+## [0.11.0] - 2026-11-06
+
+### Features
+
+- rss: add an RSS refresh interval setting, from 30 to 86400 seconds, 300 by
+  default. A new interval applies at once, counted from the last update,
+  without fetching the feeds again
+
 ## [0.10.1] - 2026-11-06
 
 ### Documentation
